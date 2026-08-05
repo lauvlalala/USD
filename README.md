@@ -1,0 +1,102 @@
+# USD: Unified On-Policy Self-Distillation
+
+Reference implementation for **USD** (Unified on-policy Self-Distillation), from
+*"Matching Supervision to the Student's Learning Capacity: A Unified Framework
+for On-Policy Self-Distillation."*
+
+## Overview
+
+On-policy self-distillation (OPSD) trains a single model to act as both student
+and teacher: the **student** generates rollouts from the plain problem prompt,
+while the **privileged teacher** — the same base model conditioned on a reference
+solution — scores each generated token to provide dense, token-level supervision.
+
+Two prior lines improve vanilla OPSD along orthogonal axes:
+- **Token selection** — *which* tokens to learn from (fixed teacher).
+- **PI control** — *how much* privileged information the teacher receives (uniform token weights).
+
+USD shows these two axes are **coupled through the student's learning capacity**
+and optimizes them jointly under a single capacity budget. Solving the Lagrangian
+reveals that one dual variable `λ` — the marginal price of learning difficulty —
+simultaneously sets the soft token-selection threshold and the direction of the
+PI-strength update. USD adds just **two scalar updates per batch** on top of
+standard OPSD, with no auxiliary networks or reward design.
+
+Per token, USD computes:
+- **divergence** `g_t = D_KL(p_T || p_S)` — the potential update magnitude;
+- **difficulty** `d_t = (log π_T(a*) − log π_S(a*))₊` — the student's surprise at the teacher's top token.
+
+and applies:
+- soft weights `w_t = σ((g_t − λ·d_t) / τ)`;
+- dual ascent `λ ← max(0, λ + η_λ·(load − ε))`, where `load = mean_t w_t·d_t`;
+- PI update `β ← clip(β + η_β·(ε − load), β_min, 1)`.
+
+Here `β ∈ [0,1]` is the PI strength: the teacher sees the first `⌊βL⌋` tokens of
+the reference solution (the final boxed answer is always kept).
+
+This code builds on TRL's experimental GOLD trainer and the vanilla OPSD
+implementation of [siyan-zhao/OPSD](https://github.com/siyan-zhao/OPSD).
+
+## Installation
+
+```bash
+conda env create -f environment.yml
+conda activate opsd
+pip install flash-attn==2.8.3 --no-build-isolation
+```
+
+## Training
+
+```bash
+bash scripts/run_usd_4b.sh    # Qwen3-4B
+bash scripts/run_usd_8b.sh    # Qwen3-8B
+```
+
+Evaluation:
+
+```bash
+cd eval
+bash run_eval.sh            # thinking mode
+bash run_eval_nonthink.sh  # non-thinking mode
+```
+
+Baselines: `scripts/run_sft.sh` (SFT), `scripts/run_grpo.sh` (GRPO).
+
+## Key USD arguments
+
+| Argument | Paper symbol | Default | Description |
+|---|---|---|---|
+| `--capacity_budget` | ε | `0.3` | Learning-capacity budget: mean weighted difficulty the student absorbs per batch. |
+| `--tau` | τ | `0.1` | Temperature for the soft token weights `σ((g_t − λ·d_t)/τ)`. |
+| `--eta_lambda` | η_λ | `0.1` | Step size for the dual ascent on `λ`. |
+| `--lambda_init` | λ₀ | `0.0` | Initial dual variable (0 = no filtering). |
+| `--beta_init` | β_init | `0.8` | Initial PI strength (fraction of reference revealed). |
+| `--eta_beta` | η_β | `0.03` | Step size for the PI residual update on `β`. |
+| `--use_token_selection` | — | `True` | Enable soft token weighting. `False` → uniform weights (PI-adaptation-only ablation). |
+| `--disable_beta_update` | — | `False` | Freeze `β` at `β_init` (token-selection-only ablation). |
+
+`β_min` is fixed at `0.1`. These defaults are shared across all model scales.
+
+**Ablation variants** (Table: Component ablation):
+- *+ Token selection* (fixed β=1): `--use_token_selection True --disable_beta_update True --beta_init 1.0`
+- *+ PI adaptation* (uniform weights): `--use_token_selection False --disable_beta_update False`
+- *+ Both* (full USD): defaults in `run_usd_*.sh`
+
+Inherited OPSD/GKD arguments (`--fixed_teacher`, `--jsd_token_clip`,
+`--max_completion_length`, `--beta`, `--use_tinker_loss`, `--reason_first`,
+thinking-mode flags, etc.) behave as in vanilla OPSD.
+
+## Citation
+
+```bibtex
+@article{yang2026usd,
+  title={Matching Supervision to the Student's Learning Capacity: A Unified Framework for On-Policy Self-Distillation},
+  author={Yang, Yongkang and Hao, Zhezheng and Zhang, Hong and Liu, Yi and Lin, Xiankun and Ji, Wence and Yu, Jiarui and Lin, Qiang and Liang, Xiaoyun and Dong, Hande},
+  year={2026}
+}
+```
+
+## Acknowledgements
+
+Built on the [TRL GOLD Trainer](https://huggingface.co/docs/trl/gold_trainer)
+and [siyan-zhao/OPSD](https://github.com/siyan-zhao/OPSD).
