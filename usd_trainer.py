@@ -827,56 +827,78 @@ class USDTrainer(SFTTrainer):
                 self._metrics["train"][f"pos_{bin_name}/capability"].append(info_gain[bm].mean().item())
                 self._metrics["train"][f"pos_{bin_name}/overlap_advantage"].append(overlap_advantage[bm].mean().item())
 
-    def compute_token_selection_mask(self, student_logits, teacher_logits, labels):
+    def compute_usd_weights(self, student_logits, teacher_logits, labels):
         """
-        Compute USD soft token weights w_t = sigmoid((g_t - lambda*d_t)/tau) and run
-        one dual-ascent step on lambda and one residual update on the PI strength beta.
+        Single entry point for the USD updates. Computes the per-token divergence
+        g_t and difficulty d_t, the aggregate load, the token weights w_t, and runs
+        the two scalar updates (dualascent on lambda, primal residual on beta).
 
-        g_t = D_KL(p_T || p_S) is the per-token divergence (update magnitude); 
-        d_t = (log pi_T(a*) - log pi_S(a*))_+ is the learning difficulty (surprise).
-        load = mean_t w_t*d_t;  lambda <- max(0, lambda+eta_lambda*(load-eps));
-        beta <- clip(beta+eta_beta*(eps-load), beta_min, 1).
-        Returns FloatTensor [B, T] of weights in (0, 1); zero on padding.
+          g_t  = D_KL(p_T || p_S)                (divergence / update magnitude)
+          d_t  = (log pi_T(a*) - log pi_S(a*))_+          (difficulty / surprise)
+          w_t  = sigmoid((g_t - lambda*d_t)/tau)if use_token_selection
+                 1                otherwise (uniform weights)
+          load = (1/N) sum_t w_t * d_t
+
+        Updates (both are plain scalars; no extra forward pass, O(T) overhead):
+          lambda <- max(0, lambda + eta_lambda*(load - eps))   [only when selecting]
+          beta   <- clip(beta + eta_beta*(eps - load), beta_min, 1)
+
+        The two switches are orthogonal: `use_token_selection` controls only the
+        token weights (and hence lambda), `disable_beta_update` controls only the
+        PI strength beta. Diagnostics are logged in every configuration.
+
+        Returns w_t as FloatTensor [B, T] when selecting, else None (uniform).
         """
         with torch.no_grad():
+            valid_mask = labels != -100
+            num_valid = valid_mask.sum().clamp(min=1)
+
+            # --- per-token divergence g_t and difficulty d_t (reuse existing logits) ---
             teacher_top1_idx = teacher_logits.argmax(dim=-1, keepdim=True)
             _t_logp = F.log_softmax(teacher_logits, dim=-1)
             t_log_top1 = _t_logp.gather(-1, teacher_top1_idx).squeeze(-1)
             teacher_probs = _t_logp.exp()
             _s_logp = F.log_softmax(student_logits, dim=-1)
             s_log_top1 = _s_logp.gather(-1, teacher_top1_idx).squeeze(-1)
-            # divergence g_t = sum pi_T * (log pi_T - log pi_S)
             divergence = (teacher_probs * (_t_logp - _s_logp)).sum(dim=-1)
             del teacher_probs, _t_logp, _s_logp, teacher_top1_idx
-            # difficulty d_t (surprise at teacher top token)
             difficulty = (t_log_top1 - s_log_top1).clamp(min=0)
             del t_log_top1, s_log_top1
-            valid_mask = labels != -100
             self._surprise_ema = (difficulty[valid_mask].mean().item()
                         if valid_mask.any() else difficulty.mean().item())
-            # soft weights w_t = sigmoid((g_t - lambda*d_t)/tau)
-            logit_score = divergence - self._lambda * difficulty
-            selection_weights = torch.sigmoid(logit_score / self.tau) * valid_mask.float()
-            # load + dual ascent on lambda
-            num_valid = valid_mask.sum().clamp(min=1)
-            load = (difficulty * selection_weights).sum() / num_valid
-            self._lambda = max(0.0, self._lambda + self.eta_lambda * (load.item() - self.capacity_budget))
-            # PI strength update via primal residual
-            if (not self.disable_beta_update and hasattr(self, 'data_collator')
-                and hasattr(self.data_collator, 'beta')):
+
+            # --- token weights: soft selection, or uniform ---
+            if self.use_token_selection:
+                logit_score = divergence - self._lambda * difficulty
+                weights = torch.sigmoid(logit_score / self.tau) * valid_mask.float()
+            else:
+                weights = valid_mask.float()
+
+            # --- aggregate load = mean_t w_t * d_t ---
+            load = (difficulty * weights).sum() / num_valid
+
+            # --- update 1: dual ascent on lambda (prices difficulty for selection) ---
+            if self.use_token_selection:
+                self._lambda = max(0.0, self._lambda
+                        + self.eta_lambda * (load.item() - self.capacity_budget))
+
+            # --- update 2: primal residual on the PI strength beta ---
+            if not self.disable_beta_update and hasattr(self.data_collator, 'beta'):
                 self.data_collator.beta = max(self.beta_min, min(1.0,
-                    self.data_collator.beta + self.eta_beta * (self.capacity_budget - load.item())))
-            # metrics
+                        self.data_collator.beta + self.eta_beta * (self.capacity_budget - load.item())))
+
+            # --- diagnostics (logged in every configuration) ---
             m = self._metrics['train']
+            m['usd/load'].append(load.item())
             m['usd/lambda'].append(self._lambda)
-            m['usd/retention_ratio'].append((selection_weights.sum() / num_valid).item())
             m['usd/avg_difficulty'].append(difficulty[valid_mask].mean().item())
             m['usd/avg_divergence'].append(divergence[valid_mask].mean().item())
-            m['usd/load'].append(load.item())
-            m['usd/avg_weight'].append(selection_weights[valid_mask].mean().item())
-            if hasattr(self, 'data_collator') and hasattr(self.data_collator, 'beta'):
+            m['usd/retention_ratio'].append((weights.sum() / num_valid).item())
+            m['usd/avg_weight'].append(weights[valid_mask].mean().item())
+            if hasattr(self.data_collator, 'beta'):
                 m['usd/beta'].append(self.data_collator.beta)
-            return selection_weights
+
+            return weights if self.use_token_selection else None
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """
@@ -956,36 +978,18 @@ class USDTrainer(SFTTrainer):
             del outputs_teacher
             empty_cache()
 
-        # === TOKEN SELECTION (if enabled) + OBSERVATION ===
+        # === USD UPDATES + OBSERVATION ===
+        # One code path for every configuration: g_t/d_t/load are always computed
+        # from the logits we already have. `use_token_selection` decides whether the
+        # loss is reweighted; `disable_beta_update` decides whether beta moves.
         token_weights = None
         if not self.use_thinking_machines_loss:
-            # Always observe diagnostics before selection
             self._observe_learnability_metrics(
                 student_logits_for_loss, teacher_logits_for_loss, shifted_labels
             )
-            if self.use_token_selection:
-                # USD soft weighting (also runs the lambda + beta updates)
-                token_weights = self.compute_token_selection_mask(
-                    student_logits_for_loss, teacher_logits_for_loss, shifted_labels
-                )
-            elif not self.disable_beta_update:
-                # PI-adaptation only (uniform token weights): update beta from the
-                # aggregate difficulty (load) via the same primal residual.
-                with torch.no_grad():
-                    valid_mask = shifted_labels != -100
-                    num_valid = valid_mask.sum().clamp(min=1)
-                    teacher_probs = F.softmax(teacher_logits_for_loss, dim=-1)
-                    student_probs = F.softmax(student_logits_for_loss, dim=-1)
-                    top_actions = teacher_probs.argmax(dim=-1)
-                    t_top = teacher_probs.gather(-1, top_actions.unsqueeze(-1)).squeeze(-1)
-                    s_top = student_probs.gather(-1, top_actions.unsqueeze(-1)).squeeze(-1)
-                    difficulty = torch.log(t_top / s_top.clamp(min=1e-8)).clamp(min=0)
-                    load = (difficulty * valid_mask.float()).sum() / num_valid
-                    self.data_collator.beta = max(self.beta_min, min(1.0,
-                        self.data_collator.beta + self.eta_beta * (self.capacity_budget - load.item())))
-                    m = self._metrics['train']
-                    m['usd/beta'].append(self.data_collator.beta)
-                    m['usd/load'].append(load.item())
+            token_weights = self.compute_usd_weights(
+                student_logits_for_loss, teacher_logits_for_loss, shifted_labels
+            )
 
         # === COMPUTE LOSS with only small tensors ===
         if self.use_thinking_machines_loss:

@@ -72,15 +72,25 @@ Baselines: `scripts/run_sft.sh` (SFT), `scripts/run_grpo.sh` (GRPO).
 | `--lambda_init` | λ₀ | `0.0` | Initial dual variable (0 = no filtering). |
 | `--beta_init` | β_init | `0.8` | Initial PI strength (fraction of reference revealed). |
 | `--eta_beta` | η_β | `0.03` | Step size for the PI residual update on `β`. |
-| `--use_token_selection` | — | `True` | Enable soft token weighting. `False` → uniform weights (PI-adaptation-only ablation). |
-| `--disable_beta_update` | — | `False` | Freeze `β` at `β_init` (token-selection-only ablation). |
+| `--use_token_selection` | — | `True` | Enable soft token weighting `w_t`. `False` → uniform weights (only `β` adapts). |
+| `--disable_beta_update` | — | `False` | Freeze `β` at `β_init` (disable PI adaptation only). |
 
 `β_min` is fixed at `0.1`. These defaults are shared across all model scales.
 
+The two switches are **orthogonal**: `--use_token_selection` controls only the
+token weights (and hence the `λ` update), while `--disable_beta_update` controls
+only the PI strength `β`. The per-token quantities `g_t`, `d_t` and the aggregate
+`load` are computed identically in all four configurations, so diagnostics remain
+comparable across ablations.
+
 **Ablation variants** (Table: Component ablation):
-- *+ Token selection* (fixed β=1): `--use_token_selection True --disable_beta_update True --beta_init 1.0`
-- *+ PI adaptation* (uniform weights): `--use_token_selection False --disable_beta_update False`
-- *+ Both* (full USD): defaults in `run_usd_*.sh`
+
+| Variant | `--use_token_selection` | `--disable_beta_update` | Notes |
+|---|---|---|---|
+| Vanilla OPSD | `False` | `True` | uniform weights, `β` frozen; set `--beta_init 1.0` |
+| + Token selection | `True` | `True` | soft weights, `β` frozen at `--beta_init 1.0` |
+| + PI adaptation | `False` | `False` | uniform weights, `β` adapts |
+| + Both (full USD) | `True` | `False` | defaults in `run_usd_*.sh` |
 
 Inherited OPSD/GKD arguments (`--fixed_teacher`, `--jsd_token_clip`,
 `--max_completion_length`, `--beta`, `--use_tinker_loss`, `--reason_first`,
