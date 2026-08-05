@@ -143,8 +143,8 @@ class CustomScriptArguments(ScriptArguments):
     beta_init: float = field(
         default=0.8,
         metadata={"help": "Initial PI strength β_init ∈ [0,1]: the fraction of the reference "
-        "solution revealed to the teacher (first ⌊βL⌋ tokens; the final boxed answer "
-        "is always kept). β is updated online via the primal residual."},
+        "reasoning revealed to the teacher (first ⌊βL⌋ characters, L = reasoning length; "
+        "the final boxed answer is always kept). β is updated online via the primal residual."},
     )
     eta_beta: float = field(
         default=0.03,

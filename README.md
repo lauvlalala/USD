@@ -31,8 +31,9 @@ and applies:
 - dual ascent `λ ← max(0, λ + η_λ·(load − ε))`, where `load = mean_t w_t·d_t`;
 - PI update `β ← clip(β + η_β·(ε − load), β_min, 1)`.
 
-Here `β ∈ [0,1]` is the PI strength: the teacher sees the first `⌊βL⌋` tokens of
-the reference solution (the final boxed answer is always kept).
+Here `β ∈ [0,1]` is the PI strength: the teacher sees the first `⌊βL⌋` characters
+of the reference *reasoning* (`L` = its length), while the final `\boxed{}` answer
+is always retained. A truncation marker is inserted at the cut point.
 
 This code builds on TRL's experimental GOLD trainer and the vanilla OPSD
 implementation of [siyan-zhao/OPSD](https://github.com/siyan-zhao/OPSD).
@@ -60,6 +61,9 @@ bash run_eval.sh            # thinking mode
 bash run_eval_nonthink.sh  # non-thinking mode
 ```
 
+Evaluation protocol: 12 samples per problem at temperature 1.0, on checkpoints
+saved every 50 steps. The same protocol is applied to all methods and baselines.
+
 Baselines: `scripts/run_sft.sh` (SFT), `scripts/run_grpo.sh` (GRPO).
 
 ## Key USD arguments
@@ -70,7 +74,7 @@ Baselines: `scripts/run_sft.sh` (SFT), `scripts/run_grpo.sh` (GRPO).
 | `--tau` | τ | `0.1` | Temperature for the soft token weights `σ((g_t − λ·d_t)/τ)`. |
 | `--eta_lambda` | η_λ | `0.1` | Step size for the dual ascent on `λ`. |
 | `--lambda_init` | λ₀ | `0.0` | Initial dual variable (0 = no filtering). |
-| `--beta_init` | β_init | `0.8` | Initial PI strength (fraction of reference revealed). |
+| `--beta_init` | β_init | `0.8` | Initial PI strength (fraction of the reference *reasoning* revealed). |
 | `--eta_beta` | η_β | `0.03` | Step size for the PI residual update on `β`. |
 | `--use_token_selection` | — | `True` | Enable soft token weighting `w_t`. `False` → uniform weights (only `β` adapts). |
 | `--disable_beta_update` | — | `False` | Freeze `β` at `β_init` (disable PI adaptation only). |
