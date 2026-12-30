@@ -12,7 +12,9 @@ On-policy self-distillation (OPSD) trains a student on its own reasoning rollout
 
 **USD** formulates capacity-matched OPSD as a single constrained optimization that jointly chooses sparse token weights $w_t \in [0, 1]$ and bidirectional guidance strengths $\beta_t \in [-1, 1]$ under one learning-difficulty budget $\varepsilon$:
 
-$$\beta_t^*(\lambda^*) = \operatorname{clip}\!\left(\frac{s_t}{\lambda^* J_t},\,-1,\,1\right), \qquad w_t^*(\lambda^*) = \mathbb{I}\!\left[\psi_t(\lambda^*) \ge \mu(\lambda^*)\right],$$
+```math
+\beta_t^*(\lambda^*) = \mathrm{clip}\!\left(\frac{s_t}{\lambda^* J_t},\,-1,\,1\right), \qquad w_t^*(\lambda^*) = \mathbb{I}\!\left[\psi_t(\lambda^*) \ge \mu(\lambda^*)\right],
+```
 
 where $J_t = K^+_t + K^-_t$ is the Jeffreys divergence, $\lambda^* \ge 0$ is solved in closed form via 28-step one-dimensional bisection, and the student is trained with the exact variational reverse-KL objective (`usd_core.py`).
 
