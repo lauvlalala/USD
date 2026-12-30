@@ -63,6 +63,7 @@ from trl.trainer.utils import (
 )
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
+from usd_core import solve_usd, variational_rkl_loss
 
 
 if is_peft_available():
@@ -137,24 +138,18 @@ class USDTrainer(SFTTrainer):
         preprocess_logits_for_metrics: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         peft_config: Optional["PeftConfig"] = None,
         use_thinking_machines_loss: bool = False,
-        fixed_teacher: bool = False,
+        fixed_teacher: bool = True,
         reason_first: bool = False,
         top_k_loss: int | None = None,
         jsd_token_clip: float | None = None,
         use_ema_teacher: bool = False,
         ema_decay: float = 0.999,
-        student_thinking: bool = False,
+        student_thinking: bool = True,
         teacher_thinking: bool = True,
         # === USD: Unified on-policy Self-Distillation ===
-        use_token_selection: bool = True,
-        selection_topk: int = 64,
-        capacity_budget: float = 0.3,
-        tau: float = 0.1,
-        eta_lambda: float = 0.1,
-        lambda_init: float = 0.0,
-        beta_init: float = 0.8,
-        eta_beta: float = 0.03,
-        disable_beta_update: bool = False,
+        usd_rho: float = 0.20,
+        usd_eps: float = 0.40,
+        usd_bisect_steps: int = 28,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -162,16 +157,14 @@ class USDTrainer(SFTTrainer):
             args.model_init_kwargs = args.model_init_kwargs or {}
             args.model_init_kwargs.setdefault("revision", self.model_revision)
 
-        # Custom data collator for self-distillation
+        # Custom data collator for aligned-prompt self-distillation
         if data_collator is None:
             data_collator = SelfDistillationDataCollator(
                 tokenizer=processing_class,
                 max_length=args.max_length,
-                reason_first=reason_first,
                 student_thinking=student_thinking,
-      teacher_thinking=teacher_thinking,
-     beta=beta_init,
-          )
+                teacher_thinking=teacher_thinking,
+            )
 
         super().__init__(
             model,
@@ -202,24 +195,12 @@ class USDTrainer(SFTTrainer):
         self.jsd_token_clip = jsd_token_clip
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
-        self._ema_params = None  # lazily initialized on first optimizer step
+        self._ema_params = None
 
-        # === USD: token weighting + PI adaptation under a shared capacity budget ===
-        # Soft token weights w_t = sigmoid((g_t - lambda*d_t)/tau); g_t is the per-token
-        # teacher-student divergence and d_t the learning difficulty (surprise).
-        # lambda ascends when the mean weighted difficulty (load) exceeds the capacity
-        # budget epsilon; PI strength beta is updated by the primal residual (see paper).
-        self.use_token_selection = use_token_selection
-        self.selection_topk = selection_topk
-        self.capacity_budget = capacity_budget
-        self.tau = tau
-        self.eta_lambda = eta_lambda
-        self._lambda = lambda_init          # dual variable lambda
-        self._lambda_init = lambda_init
-        self._surprise_ema = None        # running mean of difficulty (logging only)
-        self.eta_beta = eta_beta
-        self.beta_min = 0.1      # beta lower clip
-        self.disable_beta_update = disable_beta_update
+        # === USD hyperparameters (Equations 6-7, Algorithm 1) ===
+        self.usd_rho = usd_rho
+        self.usd_eps = usd_eps
+        self.usd_bisect_steps = usd_bisect_steps
 
         
         # Validate fixed_teacher option
@@ -682,368 +663,78 @@ class USDTrainer(SFTTrainer):
                     if name in saved:
                         param.data = saved[name]
 
-    def _save_usd_state(self, output_dir):
-        """Save USD state (dual variable lambda + PI strength beta)."""
-        import json
-        state = {"lambda": self._lambda, "beta": getattr(self.data_collator, "beta", 1.0)}
-        with open(os.path.join(output_dir, "usd_state.json"), "w") as f:
-            json.dump(state, f)
-
-    def _load_usd_state(self, checkpoint_dir):
-        """Load USD state (lambda, beta) from a checkpoint dir."""
-        import json
-        path = os.path.join(checkpoint_dir, "usd_state.json")
-        if not os.path.exists(path):
-            print(f"No usd_state.json in {checkpoint_dir}; using init lambda={self._lambda:.4f}")
-            return
-        with open(path) as f:
-            state = json.load(f)
-        self._lambda = state["lambda"]
-        if "beta" in state and hasattr(self.data_collator, "beta"):
-            self.data_collator.beta = state["beta"]
-        print(f"Loaded USD state: lambda={self._lambda:.4f}, beta={self.data_collator.beta:.4f}")
-
-    def _save_checkpoint(self, model, trial):
-        """Override to also save token selection state."""
-        super()._save_checkpoint(model, trial)
-        run_dir = self.args.output_dir
-        checkpoint_folder = f"checkpoint-{self.state.global_step}"
-        output_dir = os.path.join(run_dir, checkpoint_folder)
-        self._save_usd_state(output_dir)
-
-    def train(self, resume_from_checkpoint=None, **kwargs):
-        """Override to load token selection state when resuming."""
-        if resume_from_checkpoint is not None:
-            self._load_usd_state(resume_from_checkpoint)
-        return super().train(resume_from_checkpoint=resume_from_checkpoint, **kwargs)
-
-    def _observe_learnability_metrics(self, student_logits, teacher_logits, labels):
-        """Observe learnability metrics without filtering. For diagnostic purposes."""
-        with torch.no_grad():
-            valid_mask = labels != -100
-            if not valid_mask.any():
-                return
-
-            student_probs = F.softmax(student_logits, dim=-1)
-            teacher_probs = F.softmax(teacher_logits, dim=-1)
-            student_log_probs = F.log_softmax(student_logits, dim=-1)
-            teacher_log_probs = F.log_softmax(teacher_logits, dim=-1)
-
-            # 1. Compatibility Mass (K=64): Σ_{a ∈ TopK_S(64)} π_T(a)
-            K_small = 64
-            _, student_topk_small = torch.topk(student_logits, k=K_small, dim=-1)
-            compat_mass_k10 = torch.gather(teacher_probs, dim=-1, index=student_topk_small).sum(dim=-1)
-
-            # 2. Compatibility Mass (K=10)
-            K_tiny = 10
-            _, student_topk_tiny = torch.topk(student_logits, k=K_tiny, dim=-1)
-            compat_mass_k10 = torch.gather(teacher_probs, dim=-1, index=student_topk_tiny).sum(dim=-1)
-
-            # 3. TopK Overlap (K=64)
-            _, teacher_topk_small = torch.topk(teacher_logits, k=K_small, dim=-1)
-            st_sorted, _ = student_topk_small.sort(dim=-1)
-            tt_sorted, _ = teacher_topk_small.sort(dim=-1)
-            combined = torch.cat([st_sorted, tt_sorted], dim=-1)
-            combined_sorted, _ = combined.sort(dim=-1)
-            duplicates = (combined_sorted[..., 1:] == combined_sorted[..., :-1])
-            overlap_k64 = duplicates.sum(dim=-1).float() / K_small
-
-            # 4. G_spike proxy: max ratio log(π_T(a) / π_S(a)) for top teacher token
-            # "Surprise" = how much teacher's top-1 exceeds student's probability for that token
-            teacher_top1_idx = teacher_logits.argmax(dim=-1, keepdim=True)  # [B, T, 1]
-            teacher_top1_prob = torch.gather(teacher_probs, dim=-1, index=teacher_top1_idx).squeeze(-1)
-            student_prob_at_teacher_top1 = torch.gather(student_probs, dim=-1, index=teacher_top1_idx).squeeze(-1)
-            # Log ratio: how "surprising" is teacher's top choice to the student
-            surprise = torch.log(teacher_top1_prob / student_prob_at_teacher_top1.clamp(min=1e-8))
-
-            # 5. KL divergence
-            kl_div = (teacher_probs * (teacher_log_probs - student_log_probs)).sum(dim=-1)
-
-            # 6. Info gain (H_S - H_T)
-            teacher_entropy = -(teacher_probs * teacher_log_probs).sum(dim=-1)
-            student_entropy = -(student_probs * student_log_probs).sum(dim=-1)
-            info_gain = student_entropy - teacher_entropy
-
-            # === Core metrics (global) ===
-            vm = valid_mask
-            self._metrics["train"]["observe/compat_mass_k64_mean"].append(compat_mass_k10[vm].mean().item())
-            self._metrics["train"]["observe/overlap_k64_mean"].append(overlap_k64[vm].mean().item())
-            self._metrics["train"]["observe/surprise_mean"].append(surprise[vm].mean().item())
-            self._metrics["train"]["observe/kl_div_mean"].append(kl_div[vm].mean().item())
-
-            # === Paper metrics ===
-            # 1. Overlap Ratio (K=64)
-            self._metrics["train"]["observe/overlap_ratio"].append(overlap_k64[vm].mean().item())
-
-            # 2. Overlap-Token Advantage
-            # A_t(v) = p_bar(v) * (log q_bar(v) - log p_bar(v)) over intersection tokens
-            # Get intersection mask for each position
-            K = K_small  # 10
-            # For each position, find intersection of student top-K and teacher top-K
-            # Use the already-computed overlap info
-            # Renormalize over intersection: complex per-token, approximate with global stats
-            # Simplified: compute advantage using gathered probs on intersection tokens
-            student_topk_set = student_topk_small  # [B, T, K]
-            teacher_topk_set = teacher_topk_small  # [B, T, K]
-            # For each (b,t), find common tokens between the two top-K sets
-            # Approximate: use the overlap tokens we already detected
-            # More tractable: compute advantage on teacher's top-K using student probs
-            student_probs_at_teacher_topk = torch.gather(student_probs, dim=-1, index=teacher_topk_set)
-            teacher_probs_at_teacher_topk = torch.gather(teacher_probs, dim=-1, index=teacher_topk_set)
-            # Renormalize student over teacher's top-K
-            s_renorm = student_probs_at_teacher_topk / student_probs_at_teacher_topk.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            t_renorm = teacher_probs_at_teacher_topk / teacher_probs_at_teacher_topk.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            # Advantage: p_bar * (log q_bar - log p_bar)
-            advantage = s_renorm * (torch.log(t_renorm.clamp(min=1e-8)) - torch.log(s_renorm.clamp(min=1e-8)))
-            overlap_advantage = advantage.sum(dim=-1)  # [B, T]
-            self._metrics["train"]["observe/overlap_advantage_mean"].append(overlap_advantage[vm].mean().item())
-
-            # 3. Entropy and Entropy Gap
-            self._metrics["train"]["observe/student_entropy_mean"].append(student_entropy[vm].mean().item())
-            self._metrics["train"]["observe/teacher_entropy_mean"].append(teacher_entropy[vm].mean().item())
-            entropy_gap = (teacher_entropy - student_entropy).abs()
-            self._metrics["train"]["observe/entropy_gap_mean"].append(entropy_gap[vm].mean().item())
-
-            # === Position-binned metrics ===
-            # Bin tokens by their position in the generation (0-indexed from start of generation)
-            seq_len = valid_mask.shape[1]
-            bins = [(0, 128), (128, 256), (256, 512), (512, 1024)]
-            for bin_start, bin_end in bins:
-                if seq_len <= bin_start:
-                    break
-                actual_end = min(bin_end, seq_len)
-                bin_mask = valid_mask.clone()
-                bin_mask[:, :bin_start] = False
-                bin_mask[:, actual_end:] = False
-                bm = bin_mask
-                if not bm.any():
-                    continue
-                bin_name = f"{bin_start}-{actual_end}"
-                self._metrics["train"][f"pos_{bin_name}/overlap_ratio"].append(overlap_k64[bm].mean().item())
-                self._metrics["train"][f"pos_{bin_name}/surprise"].append(surprise[bm].mean().item())
-                self._metrics["train"][f"pos_{bin_name}/student_entropy"].append(student_entropy[bm].mean().item())
-                self._metrics["train"][f"pos_{bin_name}/teacher_entropy"].append(teacher_entropy[bm].mean().item())
-                self._metrics["train"][f"pos_{bin_name}/entropy_gap"].append(entropy_gap[bm].mean().item())
-                self._metrics["train"][f"pos_{bin_name}/capability"].append(info_gain[bm].mean().item())
-                self._metrics["train"][f"pos_{bin_name}/overlap_advantage"].append(overlap_advantage[bm].mean().item())
-
-    def compute_usd_weights(self, student_logits, teacher_logits, labels):
-        """
-        Single entry point for the USD updates. Computes the per-token divergence
-        g_t and difficulty d_t, the aggregate load, the token weights w_t, and runs
-        the two scalar updates (dualascent on lambda, primal residual on beta).
-
-          g_t  = D_KL(p_T || p_S)                (divergence / update magnitude)
-          d_t  = (log pi_T(a*) - log pi_S(a*))_+          (difficulty / surprise)
-          w_t  = sigmoid((g_t - lambda*d_t)/tau)if use_token_selection
-                 1                otherwise (uniform weights)
-          load = (1/N) sum_t w_t * d_t
-
-        Updates (both are plain scalars; no extra forward pass, O(T) overhead):
-          lambda <- max(0, lambda + eta_lambda*(load - eps))   [only when selecting]
-          beta   <- clip(beta + eta_beta*(eps - load), beta_min, 1)
-
-        The two switches are orthogonal: `use_token_selection` controls only the
-        token weights (and hence lambda), `disable_beta_update` controls only the
-        PI strength beta. Diagnostics are logged in every configuration.
-
-        Returns w_t as FloatTensor [B, T] when selecting, else None (uniform).
-        """
-        with torch.no_grad():
-            valid_mask = labels != -100
-            num_valid = valid_mask.sum().clamp(min=1)
-
-            # --- per-token divergence g_t and difficulty d_t (reuse existing logits) ---
-            teacher_top1_idx = teacher_logits.argmax(dim=-1, keepdim=True)
-            _t_logp = F.log_softmax(teacher_logits, dim=-1)
-            t_log_top1 = _t_logp.gather(-1, teacher_top1_idx).squeeze(-1)
-            teacher_probs = _t_logp.exp()
-            _s_logp = F.log_softmax(student_logits, dim=-1)
-            s_log_top1 = _s_logp.gather(-1, teacher_top1_idx).squeeze(-1)
-            divergence = (teacher_probs * (_t_logp - _s_logp)).sum(dim=-1)
-            del teacher_probs, _t_logp, _s_logp, teacher_top1_idx
-            difficulty = (t_log_top1 - s_log_top1).clamp(min=0)
-            del t_log_top1, s_log_top1
-            self._surprise_ema = (difficulty[valid_mask].mean().item()
-                        if valid_mask.any() else difficulty.mean().item())
-
-            # --- token weights: soft selection, or uniform ---
-            if self.use_token_selection:
-                logit_score = divergence - self._lambda * difficulty
-                weights = torch.sigmoid(logit_score / self.tau) * valid_mask.float()
-            else:
-                weights = valid_mask.float()
-
-            # --- aggregate load = mean_t w_t * d_t ---
-            load = (difficulty * weights).sum() / num_valid
-
-            # --- update 1: dual ascent on lambda (prices difficulty for selection) ---
-            if self.use_token_selection:
-                self._lambda = max(0.0, self._lambda
-                        + self.eta_lambda * (load.item() - self.capacity_budget))
-
-            # --- update 2: primal residual on the PI strength beta ---
-            if not self.disable_beta_update and hasattr(self.data_collator, 'beta'):
-                self.data_collator.beta = max(self.beta_min, min(1.0,
-                        self.data_collator.beta + self.eta_beta * (self.capacity_budget - load.item())))
-
-            # --- diagnostics (logged in every configuration) ---
-            m = self._metrics['train']
-            m['usd/load'].append(load.item())
-            m['usd/lambda'].append(self._lambda)
-            m['usd/avg_difficulty'].append(difficulty[valid_mask].mean().item())
-            m['usd/avg_divergence'].append(divergence[valid_mask].mean().item())
-            m['usd/retention_ratio'].append((weights.sum() / num_valid).item())
-            m['usd/avg_weight'].append(weights[valid_mask].mean().item())
-            if hasattr(self.data_collator, 'beta'):
-                m['usd/beta'].append(self.data_collator.beta)
-
-            return weights if self.use_token_selection else None
-
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        """
-        Compute the self-distillation loss with memory-efficient log-prob extraction.
-
-        Memory optimization: Extract only needed log-probs immediately and free large tensors.
-        """
-        # Get batch-level prompt lengths
+        """Compute the USD primal-dual variational reverse-KL loss (Algorithm 1)."""
         student_prompt_len = inputs["student_prompt_length"]
         teacher_prompt_len = inputs["teacher_prompt_length"]
-        sampled_token_ids = inputs["student_input_ids"][:, student_prompt_len:]
         shifted_labels = inputs["labels"][:, student_prompt_len:]
 
-        # === STUDENT FORWARD - Extract log-probs immediately ===
+        # 1. Student forward pass p_theta(. | x, y_<t)
         outputs_student = model(
             input_ids=inputs["student_input_ids"],
             attention_mask=inputs["student_attention_mask"],
         )
-
-        # Extract only what we need and convert to log-probs immediately
         student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
+        del outputs_student
 
-        if self.use_thinking_machines_loss:
-            # For reverse KL, we only need log-probs of sampled tokens
-            student_log_probs = F.log_softmax(student_logits / self.temperature, dim=-1)
-            student_log_probs_sampled = torch.gather(
-                student_log_probs, dim=-1, index=sampled_token_ids.unsqueeze(-1)
-            ).squeeze(-1)
-            del student_logits, student_log_probs  # Free immediately!
-        else:
-            # For JSD, keep logits (temperature will be applied in generalized_jsd_loss)
-            student_logits_for_loss = student_logits
-            del student_logits
-
-        # Free the full outputs (but keep reference for return_outputs if needed)
         if return_outputs:
-            # Create a minimal output object to return (just the loss, no logits)
             class MinimalOutput:
                 def __init__(self):
                     self.loss = None
 
             minimal_output = MinimalOutput()
 
-        del outputs_student
-        empty_cache()
-
-        # === TEACHER FORWARD - Extract log-probs immediately ===
-        # Choose teacher context based on mode:
-        #   use_ema_teacher       → swap in EMA weights temporarily
-        #   fixed_teacher         → disable LoRA adapters (base model = initial policy)
-        #   default (dynamic)     → no-op, use current student weights
-        if self.use_ema_teacher:
-            adapter_context = self._ema_teacher_context(model)
-        elif self.fixed_teacher and is_peft_model(model):
+        # 2. Frozen reference forward passes: unprivileged q_0 and privileged q_full
+        if self.fixed_teacher and is_peft_model(model):
             adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
         else:
             adapter_context = nullcontext()
 
         with torch.no_grad(), adapter_context:
-            outputs_teacher = model(
+            outputs_q0 = model(
+                input_ids=inputs["student_input_ids"],
+                attention_mask=inputs["student_attention_mask"],
+            )
+            q0_logits = outputs_q0.logits[:, student_prompt_len - 1 : -1, :]
+            del outputs_q0
+
+            outputs_qfull = model(
                 input_ids=inputs["teacher_input_ids"],
                 attention_mask=inputs["teacher_attention_mask"],
             )
+            qfull_logits = outputs_qfull.logits[:, teacher_prompt_len - 1 : -1, :]
+            del outputs_qfull
 
-            teacher_logits = outputs_teacher.logits[:, teacher_prompt_len - 1 : -1, :]
+        # 3. Solve USD primal-dual KKT updates via 1D bisection (Equations 6-7)
+        valid_mask = shifted_labels.ne(-100)
+        beta_map, weight_map, usd_metrics = solve_usd(
+            q0_logits=q0_logits,
+            qfull_logits=qfull_logits,
+            valid_mask=valid_mask,
+            rho=self.usd_rho,
+            eps=self.usd_eps,
+            num_bisect=self.usd_bisect_steps,
+        )
+        for k, v in usd_metrics.items():
+            self._metrics["train"][k].append(v)
 
-            if self.use_thinking_machines_loss:
-                teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
-                teacher_log_probs_sampled = torch.gather(
-                    teacher_log_probs, dim=-1, index=sampled_token_ids.unsqueeze(-1)
-                ).squeeze(-1)
-                del teacher_logits, teacher_log_probs  # Free immediately!
-            else:
-                teacher_logits_for_loss = teacher_logits
-                del teacher_logits
-
-            del outputs_teacher
-            empty_cache()
-
-        # === USD UPDATES + OBSERVATION ===
-        # One code path for every configuration: g_t/d_t/load are always computed
-        # from the logits we already have. `use_token_selection` decides whether the
-        # loss is reweighted; `disable_beta_update` decides whether beta moves.
-        token_weights = None
-        if not self.use_thinking_machines_loss:
-            self._observe_learnability_metrics(
-                student_logits_for_loss, teacher_logits_for_loss, shifted_labels
-            )
-            token_weights = self.compute_usd_weights(
-                student_logits_for_loss, teacher_logits_for_loss, shifted_labels
-            )
-
-        # === COMPUTE LOSS with only small tensors ===
-        if self.use_thinking_machines_loss:
-            # Thinking Machines uses RL-style policy gradient:
-            # Advantage = log π_teacher(x) - log π_student(x)
-            # Loss = -E[Advantage * log π_student(x)]
-            #
-            # CRITICAL: advantage must be detached to prevent gradients flowing through it.
-            # We want: ∇θ L = -E[A(x) * ∇θ log π_student(x)]
-            # NOT: ∇θ L = -E[(T(x) - S(x)) * ∇θ S(x)] where both terms differentiate
-
-            advantage = (teacher_log_probs_sampled - student_log_probs_sampled).detach()
-
-            # Apply masking before computing loss
-            if shifted_labels is not None:
-                mask = shifted_labels != -100
-                advantage = advantage[mask]
-                student_log_probs_sampled_masked = student_log_probs_sampled[mask]
-            else:
-                student_log_probs_sampled_masked = student_log_probs_sampled
-
-            # Policy gradient loss: -advantage * log π_student
-            # Negative because we minimize loss (gradient descent), but want to maximize reward
-            loss = -(advantage * student_log_probs_sampled_masked).mean()
-
-            del (
-                student_log_probs_sampled,
-                teacher_log_probs_sampled,
-                advantage,
-                student_log_probs_sampled_masked,
-            )
-        else:
-            per_token_beta = None
-            # Temperature is applied inside generalized_jsd_loss
-            loss = self.generalized_jsd_loss(
-                student_logits=student_logits_for_loss,
-                teacher_logits=teacher_logits_for_loss,
-                labels=shifted_labels,
-                beta=self.beta,
-                temperature=self.temperature,
-                top_k=self.top_k_loss,
-                token_clip=self.jsd_token_clip,
-                token_weights=token_weights,
-                per_token_beta=per_token_beta,
-            )
-            del student_logits_for_loss, teacher_logits_for_loss
-
+        # 4. Exact chunked variational reverse-KL loss (Equations 2-3)
+        loss = variational_rkl_loss(
+            student_logits=student_logits,
+            q0_logits=q0_logits,
+            qfull_logits=qfull_logits,
+            labels=shifted_labels,
+            beta_map=beta_map,
+            weight_map=weight_map,
+            temperature=self.temperature,
+        )
+        del student_logits, q0_logits, qfull_logits
         empty_cache()
 
         if return_outputs:
             minimal_output.loss = loss
             return (loss, minimal_output)
-        else:
-            return loss
+        return loss
 
     def generate_teacher_reasoning(
         self, model, teacher_reasoning_prompts, teacher_reasoning_attention_mask=None

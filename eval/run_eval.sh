@@ -1,24 +1,18 @@
 #!/bin/bash
+# Evaluate USD checkpoints on AIME 2024, AIME 2025, and HMMT 2025 (Avg@12, thinking mode).
+BASE_MODEL="${BASE_MODEL:-Qwen/Qwen3-4B}"
+EXP_DIR="${EXP_DIR:-../outputs/usd_qwen3_4b}"
+STEP="${STEP:-100}"
+TP_SIZE="${TP_SIZE:-4}"
 
-BASE_MODEL="Qwen/Qwen3-1.7B"
-EXP_DIR="./outputs/usd"
-
-# evaluate base model performance
-NCCL_P2P_DISABLE=1 CUDA_VISIBLE_DEVICES=0,1,2,3 python evaluate_math.py \
-    --base_model "$BASE_MODEL" \
-    --dataset "aime24" \
-    --val_n 12 \
-    --temperature 1.0 \
-    --tensor_parallel_size 4
-wait 
-
-# after trained, evaluate the performance of the trained model. 
-for step in 25 50 75 100; do
-    NCCL_P2P_DISABLE=1 CUDA_VISIBLE_DEVICES=0,1,2,3 python evaluate_math.py \
+for ds in aime24 aime25 hmmt25; do
+    python evaluate_math.py \
         --base_model "$BASE_MODEL" \
-        --dataset "aime24" \
+        --dataset "$ds" \
         --val_n 12 \
         --temperature 1.0 \
-        --tensor_parallel_size 4 \
-        --checkpoint_dir "$EXP_DIR/checkpoint-$step"
+        --top_p 0.95 \
+        --max_new_tokens 38912 \
+        --tensor_parallel_size "$TP_SIZE" \
+        --checkpoint_dir "$EXP_DIR/checkpoint-$STEP"
 done
