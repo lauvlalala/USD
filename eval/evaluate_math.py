@@ -235,10 +235,10 @@ def evaluate_math500(
         dataset = load_dataset("HuggingFaceH4/aime_2024", split="train")
         print(f"Loaded HuggingFaceH4/aime_2024 dataset with {len(dataset)} problems")
     elif dataset_name.lower() == "aime25":
-        dataset = load_dataset("yentinglin/aime_2025", split="train", trust_remote_code=True)
+        dataset = load_dataset("yentinglin/aime_2025", split="train")
         print(f"Loaded yentinglin/aime_2025 dataset with {len(dataset)} problems")
     elif dataset_name.lower() == "hmmt25":
-        dataset = load_dataset("MathArena/hmmt_feb_2025", split="train", trust_remote_code=True)
+        dataset = load_dataset("MathArena/hmmt_feb_2025", split="train")
         print(f"Loaded MathArena/hmmt_feb_2025 dataset with {len(dataset)} problems")
     else:
         raise ValueError(
